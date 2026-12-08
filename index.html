@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title></title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html, body {
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+            background: #000;
+        }
+        /* 全屏三层画布 + 视频，无任何文字、边框、标题 */
+        #video, #bgCanvas, #layerCanvas, #uiCanvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            transform: scaleX(-1);
+        }
+        #video {
+            visibility: hidden;
+            z-index: 1;
+        }
+        #bgCanvas {
+            z-index: 2;
+        }
+        #layerCanvas {
+            z-index: 3;
+        }
+        #uiCanvas {
+            z-index: 4;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="bgCanvas"></canvas>
+    <canvas id="layerCanvas"></canvas>
+    <canvas id="uiCanvas"></canvas>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+    <script>
+        const video = document.getElementById('video');
+        const bgCanvas = document.getElementById('bgCanvas');
+        const layerCanvas = document.getElementById('layerCanvas');
+        const uiCanvas = document.getElementById('uiCanvas');
+        const bgCtx = bgCanvas.getContext('2d');
+        const layerCtx = layerCanvas.getContext('2d');
+        const uiCtx = uiCanvas.getContext('2d');
+
+        const cfg = {
+            pinchMaxDistance: 50,
+            glowSize: 20,
+            glowColor: '#00ffff',
+            lineWidth: 0 // 边框宽度0=完全透明不显示
+        };
+
+        // 8种艺术滤镜
+        const FILTER_LIST = [
+            "sketch", "oil", "dot", "handPaint",
+            "cartoon", "invert", "mosaic", "emboss"
+        ];
+
+        let savedRectList = [];
+        let currentRect = null;
+        let currentFilter = "";
+        let lastHasTwoPinch = false;
+
+        // 全屏画布适配
+        function resizeCanvas() {
+            const w = window.innerWidth;
+            const h = window.innerHeight;
+            bgCanvas.width = w;
+            bgCanvas.height = h;
+            layerCanvas.width = w;
+            layerCanvas.height = h;
+            uiCanvas.width = w;
+            uiCanvas.height = h;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        function getDistance(p1, p2) {
+            const dx = p1.x - p2.x;
+            const dy = p1.y - p2.y;
+            return Math.sqrt(dx * dx + dy * dy);
+        }
+
+        // 捏合发光亮点
+        function drawLight(x, y) {
+            const grad = uiCtx.createRadialGradient(x, y, 0, x, y, cfg.glowSize);
+            grad.addColorStop(0, cfg.glowColor);
+            grad.addColorStop(0.5, 'rgba(0,255,255,0.4)');
+            grad.addColorStop(1, 'rgba(0,255,255,0)');
+            uiCtx.fillStyle = grad;
+            uiCtx.beginPath();
+            uiCtx.arc(x, y, cfg.glowSize, 0, Math.PI * 2);
+            uiCtx.fill();
+        }
+
+        function getRectBox(p1, p2) {
+            const minX = Math.min(p1.x, p2.x);
+            const minY = Math.min(p1.y, p2.y);
+            const w = Math.abs(p2.x - p1.x);
+            const h = Math.abs(p2.y - p1.y);
+            return { x: minX, y: minY, w, h };
+        }
+
+        // 滤镜处理
+        function applyFilter(ctx, sourceCtx, rect, filterType) {
+            const { x, y, w, h } = rect;
+            const imgData = sourceCtx.getImageData(x, y, w, h);
+            const data = imgData.data;
+
+            switch (filterType) {
+                case "sketch":
+                    for (let i = 0; i < data.length; i += 4) {
+                        const gray = (data[i] + data[i+1] + data[i+2]) / 3;
+                        const val = gray > 120 ? 255 : 0;
+                        data[i] = data[i+1] = data[i+2] = val;
+                    }
+                    break;
+                case "oil":
+                    for (let i = 0; i < data.length; i += 4) {
+                        data[i] = Math.round(data[i] / 32) * 32;
+                        data[i+1] = Math.round(data[i+1] / 32) * 32;
+                        data[i+2] = Math.round(data[i+2] / 32) * 32;
+                    }
+                    break;
+                case "dot":
+                    for (let i = 0; i < data.length; i += 4) {
+                        const gray = (data[i] + data[i+1] + data[i+2]) / 3;
+                        const dotRadius = gray / 255 * 6;
+                        const px = (i / 4) % w;
+                        const py = Math.floor((i / 4) / w);
+                        const dist = Math.hypot((px % 8)-4, (py % 8)-4);
+                        if (dist > dotRadius) data[i] = data[i+1] = data[i+2] = 0;
+                        else data[i] = data[i+1] = data[i+2] = 255;
+                    }
+                    break;
+                case "handPaint":
+                    for (let i = 0; i < data.length; i += 4) {
+                        data[i] = Math.min(255, data[i] * 1.4);
+                        data[i+1] = Math.min(255, data[i+1] * 1.3);
+                        data[i+2] = Math.min(255, data[i+2] * 1.2);
+                    }
+                    break;
+                case "cartoon":
+                    for (let i = 0; i < data.length; i += 4) {
+                        data[i] = Math.round(data[i] / 64) * 64;
+                        data[i+1] = Math.round(data[i+1] / 64) * 64;
+                        data[i+2] = Math.round(data[i+2] / 64) * 64;
+                    }
+                    break;
+                case "invert":
+                    for (let i = 0; i < data.length; i += 4) {
+                        data[i] = 255 - data[i];
+                        data[i+1] = 255 - data[i+1];
+                        data[i+2] = 255 - data[i+2];
+                    }
+                    break;
+                case "mosaic":
+                    const block = 12;
+                    for (let py = 0; py < h; py += block) {
+                        for (let px = 0; px < w; px += block) {
+                            const idx = ((py * w) + px) * 4;
+                            const r = data[idx], g = data[idx+1], b = data[idx+2];
+                            for (let by = 0; by < block; by++) {
+                                for (let bx = 0; bx < block; bx++) {
+                                    const p = ((py + by) * w + (px + bx)) * 4;
+                                    if (p < data.length) {
+                                        data[p] = r; data[p+1] = g; data[p+2] = b;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                case "emboss":
+                    const copy = [...data];
+                    for (let i = w * 4; i < data.length; i += 4) {
+                        data[i] = Math.min(255, Math.max(0, copy[i] - copy[i - w*4] + 128));
+                        data[i+1] = Math.min(255, Math.max(0, copy[i+1] - copy[i - w*4 + 1] + 128));
+                        data[i+2] = Math.min(255, Math.max(0, copy[i+2] - copy[i - w*4 + 2] + 128));
+                    }
+                    break;
+            }
+            ctx.putImageData(imgData, rect.x, rect.y);
+        }
+
+        function render(pinchPoints) {
+            // 底层原始画面全屏填充
+            bgCtx.clearRect(0,0,bgCanvas.width,bgCanvas.height);
+            bgCtx.drawImage(video, 0,0, bgCanvas.width, bgCanvas.height);
+
+            layerCtx.clearRect(0,0,layerCanvas.width,layerCanvas.height);
+            // 绘制所有保存图层（无边框）
+            savedRectList.forEach(item => {
+                const box = getRectBox(item.p1, item.p2);
+                applyFilter(layerCtx, bgCtx, box, item.filter);
+            });
+
+            // 当前拖动矩形实时滤镜预览
+            if (pinchPoints.length === 2 && currentRect) {
+                const box = getRectBox(currentRect.p1, currentRect.p2);
+                applyFilter(layerCtx, bgCtx, box, currentFilter);
+            }
+
+            // UI层只画亮点，不绘制任何矩形边框
+            uiCtx.clearRect(0,0,uiCanvas.width,uiCanvas.height);
+            if (pinchPoints.length === 2) {
+                drawLight(pinchPoints[0].x, pinchPoints[0].y);
+                drawLight(pinchPoints[1].x, pinchPoints[1].y);
+            }
+        }
+
+        function onHandResults(results) {
+            const pinchPoints = [];
+            const w = bgCanvas.width;
+            const h = bgCanvas.height;
+
+            for (const landmarks of results.multiHandLandmarks) {
+                const thumb = {x: landmarks[4].x * w, y: landmarks[4].y * h};
+                const index = {x: landmarks[8].x * w, y: landmarks[8].y * h};
+                const dist = getDistance(thumb, index);
+                if (dist < cfg.pinchMaxDistance) {
+                    pinchPoints.push({
+                        x: (thumb.x + index.x) / 2,
+                        y: (thumb.y + index.y) / 2
+                    });
+                }
+            }
+
+            const nowTwoPinch = pinchPoints.length === 2;
+            if (!lastHasTwoPinch && nowTwoPinch) {
+                const randIdx = Math.floor(Math.random() * FILTER_LIST.length);
+                currentFilter = FILTER_LIST[randIdx];
+            }
+
+            if (lastHasTwoPinch && !nowTwoPinch && currentRect) {
+                savedRectList.push({
+                    p1: {...currentRect.p1},
+                    p2: {...currentRect.p2},
+                    filter: currentFilter
+                });
+                currentRect = null;
+                currentFilter = "";
+            }
+
+            if (nowTwoPinch) {
+                currentRect = {
+                    p1: {...pinchPoints[0]},
+                    p2: {...pinchPoints[1]}
+                };
+            }
+
+            render(pinchPoints);
+            lastHasTwoPinch = nowTwoPinch;
+        }
+
+        async function initHands() {
+            const hands = new Hands({
+                locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+            });
+            hands.setOptions({
+                maxNumHands: 2,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            hands.onResults(onHandResults);
+
+            const camera = new Camera(video, {
+                onFrame: async () => await hands.send({ image: video }),
+                width: window.innerWidth,
+                height: window.innerHeight
+            });
+            camera.start();
+        }
+        initHands();
+    </script>
+</body>
+</html>
